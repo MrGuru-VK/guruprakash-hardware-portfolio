@@ -1,0 +1,603 @@
+"""Tkinter graphical user interface for Python Desktop Calculator."""
+
+import tkinter as tk
+from typing import Callable, Optional
+
+from backend import SUPPORTED_OPERATORS, calculate
+
+
+class RoundedButton(tk.Canvas):
+    """Custom rounded-rectangle button drawn on a Tkinter Canvas."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        text: str,
+        command: Callable[[], None],
+        bg_color: str,
+        hover_color: str,
+        text_color: str = "#F8FAFC",
+        radius: int = 12,
+        font_tuple: tuple[str, int, str] = ("Segoe UI", 14, "bold"),
+        min_width: int = 64,
+        min_height: int = 56,
+    ) -> None:
+        super().__init__(
+            parent,
+            highlightthickness=0,
+            bd=0,
+            bg=parent.cget("bg"),
+            width=min_width,
+            height=min_height,
+            cursor="hand2",
+        )
+        self.text = text
+        self.command = command
+        self.bg_color = bg_color
+        self.hover_color = hover_color
+        self.text_color = text_color
+        self.radius = radius
+        self.font_tuple = font_tuple
+        self._current_fill = bg_color
+        self._enabled = True
+
+        self.bind("<Configure>", self._redraw)
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<ButtonPress-1>", self._on_press)
+        self.bind("<ButtonRelease-1>", self._on_release)
+
+    def _round_rect_points(
+        self, x1: float, y1: float, x2: float, y2: float, r: float
+    ) -> list[float]:
+        r = max(2.0, min(r, (x2 - x1) / 2.0, (y2 - y1) / 2.0))
+        return [
+            x1 + r, y1,
+            x2 - r, y1,
+            x2, y1,
+            x2, y1 + r,
+            x2, y2 - r,
+            x2, y2,
+            x2 - r, y2,
+            x1 + r, y2,
+            x1, y2,
+            x1, y2 - r,
+            x1, y1 + r,
+            x1, y1,
+        ]
+
+    def _redraw(self, _event: Optional[tk.Event] = None) -> None:
+        self.delete("all")
+        width = max(self.winfo_width(), 10)
+        height = max(self.winfo_height(), 10)
+        pad = 2
+        points = self._round_rect_points(
+            pad, pad, width - pad, height - pad, float(self.radius)
+        )
+        self.create_polygon(points, smooth=True, fill=self._current_fill, outline="")
+        self.create_text(
+            width / 2.0,
+            height / 2.0,
+            text=self.text,
+            fill=self.text_color,
+            font=self.font_tuple,
+        )
+
+    def _on_enter(self, _event: tk.Event) -> None:
+        if self._enabled:
+            self._current_fill = self.hover_color
+            self._redraw()
+
+    def _on_leave(self, _event: tk.Event) -> None:
+        self._current_fill = self.bg_color
+        self._redraw()
+
+    def _on_press(self, _event: tk.Event) -> None:
+        if self._enabled:
+            self._current_fill = self.hover_color
+            self._redraw()
+
+    def _on_release(self, event: tk.Event) -> None:
+        if not self._enabled:
+            return
+        inside = (0 <= event.x <= self.winfo_width()) and (
+            0 <= event.y <= self.winfo_height()
+        )
+        self._current_fill = self.hover_color if inside else self.bg_color
+        self._redraw()
+        if inside:
+            self.command()
+
+
+class CalculatorApp:
+    """Main GUI application class managing state, responsive history bar, and keys."""
+
+    SIDE_HISTORY_BREAKPOINT = 560
+
+    # Modern dark palette
+    WINDOW_BG = "#11151C"
+    DISPLAY_BG = "#1B2230"
+    DISPLAY_BORDER = "#2A354A"
+    HISTORY_BG = "#161C27"
+    HISTORY_ITEM_BG = "#1F2838"
+    HISTORY_ITEM_ACTIVE = "#2B374D"
+    TEXT_PRIMARY = "#F8FAFC"
+    TEXT_SECONDARY = "#94A3B8"
+    TEXT_ERROR = "#F87171"
+
+    NUM_BG = "#232B3B"
+    NUM_HOVER = "#2E394E"
+
+    OP_BG = "#2563EB"
+    OP_HOVER = "#3B82F6"
+
+    UTIL_BG = "#334155"
+    UTIL_HOVER = "#475569"
+
+    EQUALS_BG = "#0D9488"
+    EQUALS_HOVER = "#14B8A6"
+
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        self.root.title("Python Desktop Calculator")
+        self.root.geometry("400x620")
+        self.root.minsize(330, 500)
+        self.root.configure(bg=self.WINDOW_BG)
+
+        # Calculator state
+        self.current_input: str = "0"
+        self.stored_value: Optional[str] = None
+        self.pending_operator: Optional[str] = None
+        self.reset_next_input: bool = False
+        self.is_error: bool = False
+
+        # History state: list of (expression_str, result_str)
+        self.history: list[tuple[str, str]] = []
+        self.history_visible: bool = True
+        self._side_history_mode: Optional[bool] = None
+
+        self._build_layout()
+        self._bind_keys()
+        self._refresh_display()
+        self._refresh_history()
+        self.root.bind("<Configure>", self._on_window_resize)
+
+    def _build_layout(self) -> None:
+        """Build top bar, contrasting display, history bar, and keypad."""
+        # Top utility bar for toggling history
+        self.top_bar = tk.Frame(self.root, bg=self.WINDOW_BG, padx=14, pady=4)
+        self.top_bar.grid_columnconfigure(0, weight=1)
+
+        self.toggle_history_btn = tk.Button(
+            self.top_bar,
+            text="Hide History",
+            command=self.toggle_history,
+            bg=self.UTIL_BG,
+            fg=self.TEXT_PRIMARY,
+            activebackground=self.UTIL_HOVER,
+            activeforeground=self.TEXT_PRIMARY,
+            relief="flat",
+            bd=0,
+            padx=10,
+            pady=4,
+            font=("Segoe UI", 9, "bold"),
+            cursor="hand2",
+        )
+        self.toggle_history_btn.grid(row=0, column=1, sticky="e")
+
+        # Contrasting display container
+        self.display_frame = tk.Frame(
+            self.root,
+            bg=self.DISPLAY_BG,
+            highlightbackground=self.DISPLAY_BORDER,
+            highlightthickness=1,
+            padx=16,
+            pady=10,
+        )
+        self.display_frame.grid_rowconfigure(0, weight=1)
+        self.display_frame.grid_rowconfigure(1, weight=2)
+        self.display_frame.grid_columnconfigure(0, weight=1)
+
+        self.expression_var = tk.StringVar(value="")
+        self.expression_label = tk.Label(
+            self.display_frame,
+            textvariable=self.expression_var,
+            bg=self.DISPLAY_BG,
+            fg=self.TEXT_SECONDARY,
+            font=("Segoe UI", 11),
+            anchor="e",
+        )
+        self.expression_label.grid(row=0, column=0, sticky="nsew")
+
+        self.display_var = tk.StringVar(value="0")
+        self.display_label = tk.Label(
+            self.display_frame,
+            textvariable=self.display_var,
+            bg=self.DISPLAY_BG,
+            fg=self.TEXT_PRIMARY,
+            font=("Segoe UI", 28, "bold"),
+            anchor="e",
+        )
+        self.display_label.grid(row=1, column=0, sticky="nsew")
+
+        # History bar container
+        self.history_frame = tk.Frame(
+            self.root,
+            bg=self.HISTORY_BG,
+            highlightbackground=self.DISPLAY_BORDER,
+            highlightthickness=1,
+            padx=10,
+            pady=6,
+        )
+        self.history_frame.grid_rowconfigure(1, weight=1)
+        self.history_frame.grid_columnconfigure(0, weight=1)
+
+        history_header = tk.Frame(self.history_frame, bg=self.HISTORY_BG)
+        history_header.grid(row=0, column=0, sticky="ew", pady=(0, 4))
+        history_header.grid_columnconfigure(0, weight=1)
+
+        tk.Label(
+            history_header,
+            text="HISTORY (click result to load)",
+            bg=self.HISTORY_BG,
+            fg=self.TEXT_SECONDARY,
+            font=("Segoe UI", 8, "bold"),
+            anchor="w",
+        ).grid(row=0, column=0, sticky="w")
+
+        tk.Button(
+            history_header,
+            text="Clear Hist",
+            command=self.clear_history,
+            bg=self.HISTORY_BG,
+            fg=self.TEXT_SECONDARY,
+            activebackground=self.HISTORY_ITEM_BG,
+            activeforeground=self.TEXT_PRIMARY,
+            relief="flat",
+            bd=0,
+            padx=6,
+            pady=1,
+            font=("Segoe UI", 8, "bold"),
+            cursor="hand2",
+        ).grid(row=0, column=1, sticky="e")
+
+        self.history_listbox = tk.Listbox(
+            self.history_frame,
+            bg=self.HISTORY_BG,
+            fg=self.TEXT_PRIMARY,
+            selectbackground=self.HISTORY_ITEM_ACTIVE,
+            selectforeground=self.TEXT_PRIMARY,
+            highlightthickness=0,
+            bd=0,
+            activestyle="none",
+            font=("Consolas", 10),
+            height=4,
+        )
+        self.history_listbox.grid(row=1, column=0, sticky="nsew")
+        self.history_listbox.bind("<ButtonRelease-1>", self._on_history_select)
+
+        # Keypad container
+        self.keypad_frame = tk.Frame(
+            self.root,
+            bg=self.WINDOW_BG,
+            padx=14,
+            pady=4,
+        )
+        for r in range(5):
+            self.keypad_frame.grid_rowconfigure(r, weight=1)
+        for c in range(4):
+            self.keypad_frame.grid_columnconfigure(c, weight=1)
+
+        buttons = [
+            # Row 0: C, DEL, %, /
+            ("C", 0, 0, self.UTIL_BG, self.UTIL_HOVER, self.clear_all),
+            ("DEL", 0, 1, self.UTIL_BG, self.UTIL_HOVER, self.delete_last),
+            ("%", 0, 2, self.OP_BG, self.OP_HOVER, lambda: self.select_operator("%")),
+            ("/", 0, 3, self.OP_BG, self.OP_HOVER, lambda: self.select_operator("/")),
+            # Row 1: 7, 8, 9, *
+            ("7", 1, 0, self.NUM_BG, self.NUM_HOVER, lambda: self.append_digit("7")),
+            ("8", 1, 1, self.NUM_BG, self.NUM_HOVER, lambda: self.append_digit("8")),
+            ("9", 1, 2, self.NUM_BG, self.NUM_HOVER, lambda: self.append_digit("9")),
+            ("*", 1, 3, self.OP_BG, self.OP_HOVER, lambda: self.select_operator("*")),
+            # Row 2: 4, 5, 6, -
+            ("4", 2, 0, self.NUM_BG, self.NUM_HOVER, lambda: self.append_digit("4")),
+            ("5", 2, 1, self.NUM_BG, self.NUM_HOVER, lambda: self.append_digit("5")),
+            ("6", 2, 2, self.NUM_BG, self.NUM_HOVER, lambda: self.append_digit("6")),
+            ("-", 2, 3, self.OP_BG, self.OP_HOVER, lambda: self.select_operator("-")),
+            # Row 3: 1, 2, 3, +
+            ("1", 3, 0, self.NUM_BG, self.NUM_HOVER, lambda: self.append_digit("1")),
+            ("2", 3, 1, self.NUM_BG, self.NUM_HOVER, lambda: self.append_digit("2")),
+            ("3", 3, 2, self.NUM_BG, self.NUM_HOVER, lambda: self.append_digit("3")),
+            ("+", 3, 3, self.OP_BG, self.OP_HOVER, lambda: self.select_operator("+")),
+            # Row 4: 0 (spans 2 cols), ., =
+            ("0", 4, 0, self.NUM_BG, self.NUM_HOVER, lambda: self.append_digit("0"), 2),
+            (".", 4, 2, self.NUM_BG, self.NUM_HOVER, self.append_decimal, 1),
+            ("=", 4, 3, self.EQUALS_BG, self.EQUALS_HOVER, self.evaluate, 1),
+        ]
+
+        for item in buttons:
+            label, row, col, bg, hover, cmd = item[:6]
+            colspan = item[6] if len(item) > 6 else 1
+            btn = RoundedButton(
+                self.keypad_frame,
+                text=label,
+                command=cmd,
+                bg_color=bg,
+                hover_color=hover,
+                text_color=self.TEXT_PRIMARY,
+                radius=12,
+                font_tuple=("Segoe UI", 15, "bold"),
+            )
+            btn.grid(
+                row=row,
+                column=col,
+                columnspan=colspan,
+                sticky="nsew",
+                padx=5,
+                pady=5,
+            )
+
+        self._apply_responsive_layout(use_side_history=False)
+
+    def _reset_root_grid_weights(self) -> None:
+        for r in range(4):
+            self.root.grid_rowconfigure(r, weight=0)
+        for c in range(2):
+            self.root.grid_columnconfigure(c, weight=0)
+
+    def _apply_responsive_layout(self, use_side_history: bool) -> None:
+        """Position history_frame on the right when wide/maximized or below when narrow."""
+        self._side_history_mode = use_side_history
+        self._reset_root_grid_weights()
+
+        if use_side_history:
+            # Left column: top bar, display, keypad | Right column: full-height history bar
+            self.root.grid_columnconfigure(0, weight=3)
+            self.root.grid_columnconfigure(1, weight=2)
+            self.root.grid_rowconfigure(0, weight=0)
+            self.root.grid_rowconfigure(1, weight=2)
+            self.root.grid_rowconfigure(2, weight=5)
+
+            self.top_bar.grid(row=0, column=0, sticky="ew", pady=(10, 0))
+            self.display_frame.grid(row=1, column=0, sticky="nsew", padx=(14, 7), pady=(6, 6))
+            self.keypad_frame.grid(row=2, column=0, sticky="nsew", padx=(0, 0), pady=(0, 10))
+
+            if self.history_visible:
+                self.history_frame.grid(
+                    row=0,
+                    column=1,
+                    rowspan=3,
+                    sticky="nsew",
+                    padx=(7, 14),
+                    pady=(14, 14),
+                )
+            else:
+                self.history_frame.grid_remove()
+        else:
+            # Stacked layout for normal/narrow window sizes
+            self.root.grid_columnconfigure(0, weight=1)
+            self.root.grid_rowconfigure(0, weight=0)
+            self.root.grid_rowconfigure(1, weight=2)
+            self.root.grid_rowconfigure(2, weight=2)
+            self.root.grid_rowconfigure(3, weight=5)
+
+            self.top_bar.grid(row=0, column=0, sticky="ew", pady=(10, 0))
+            self.display_frame.grid(row=1, column=0, sticky="nsew", padx=14, pady=(6, 6))
+            self.keypad_frame.grid(row=3, column=0, sticky="nsew", padx=0, pady=(0, 10))
+
+            if self.history_visible:
+                self.history_frame.grid(
+                    row=2,
+                    column=0,
+                    rowspan=1,
+                    sticky="nsew",
+                    padx=14,
+                    pady=(0, 6),
+                )
+            else:
+                self.history_frame.grid_remove()
+
+    def _on_window_resize(self, event: tk.Event) -> None:
+        if event.widget is not self.root:
+            return
+        use_side = event.width >= self.SIDE_HISTORY_BREAKPOINT
+        if use_side != self._side_history_mode:
+            self._apply_responsive_layout(use_side_history=use_side)
+
+    def _bind_keys(self) -> None:
+        """Bind keyboard keys to calculator actions."""
+        self.root.bind("<Key>", self._on_key_press)
+        self.root.bind("<Return>", lambda _e: self.evaluate())
+        self.root.bind("<KP_Enter>", lambda _e: self.evaluate())
+        self.root.bind("<BackSpace>", lambda _e: self.delete_last())
+        self.root.bind("<Escape>", lambda _e: self.clear_all())
+
+    def _on_key_press(self, event: tk.Event) -> None:
+        """Route printable character keys for digits, decimals, and operators."""
+        char = event.char
+        if not char:
+            return
+
+        if char in "0123456789":
+            self.append_digit(char)
+        elif char == ".":
+            self.append_decimal()
+        elif char in SUPPORTED_OPERATORS:
+            self.select_operator(char)
+        elif char == "=":
+            self.evaluate()
+        elif char.lower() == "c":
+            self.clear_all()
+
+    def toggle_history(self) -> None:
+        """Show or hide the history bar."""
+        self.history_visible = not self.history_visible
+        self.toggle_history_btn.configure(
+            text="Hide History" if self.history_visible else "Show History"
+        )
+        self._apply_responsive_layout(use_side_history=bool(self._side_history_mode))
+
+    def clear_history(self) -> None:
+        """Clear all saved calculation history items."""
+        self.history.clear()
+        self._refresh_history()
+
+    def _add_history_entry(self, expr: str, result: str) -> None:
+        """Append a valid result entry to the calculation history."""
+        if not result.startswith("Error:"):
+            self.history.append((expr, result))
+            self._refresh_history()
+
+    def _refresh_history(self) -> None:
+        """Render history entries in reverse chronological order."""
+        self.history_listbox.delete(0, tk.END)
+        for expr, result in reversed(self.history):
+            self.history_listbox.insert(tk.END, f"{expr} {result}")
+        if not self.history:
+            self.history_listbox.insert(tk.END, "No calculations yet")
+
+    def _on_history_select(self, _event: tk.Event) -> None:
+        """Load the selected history calculation's result into the active input."""
+        if not self.history:
+            return
+        selection = self.history_listbox.curselection()
+        if not selection:
+            return
+        idx_from_top = selection[0]
+        reversed_entries = list(reversed(self.history))
+        if 0 <= idx_from_top < len(reversed_entries):
+            _expr, result = reversed_entries[idx_from_top]
+            self.current_input = result
+            self.is_error = False
+            self.reset_next_input = False
+            self._refresh_display()
+            self.root.focus_set()
+
+    def _refresh_display(self) -> None:
+        """Update main readout and secondary expression line."""
+        self.display_var.set(self.current_input)
+        self.display_label.configure(
+            fg=self.TEXT_ERROR if self.is_error else self.TEXT_PRIMARY
+        )
+
+        if self.stored_value is not None and self.pending_operator is not None:
+            self.expression_var.set(f"{self.stored_value} {self.pending_operator}")
+        else:
+            self.expression_var.set("")
+
+    def clear_all(self) -> None:
+        """Reset calculator state and display."""
+        self.current_input = "0"
+        self.stored_value = None
+        self.pending_operator = None
+        self.reset_next_input = False
+        self.is_error = False
+        self._refresh_display()
+
+    def delete_last(self) -> None:
+        """Remove the last entered character from the current number."""
+        if self.is_error:
+            self.clear_all()
+            return
+
+        if self.reset_next_input:
+            self.current_input = "0"
+            self.reset_next_input = False
+            self._refresh_display()
+            return
+
+        if len(self.current_input) > 1:
+            self.current_input = self.current_input[:-1]
+            if self.current_input == "-":
+                self.current_input = "0"
+        else:
+            self.current_input = "0"
+
+        self._refresh_display()
+
+    def append_digit(self, digit: str) -> None:
+        """Append a digit (0-9) to the active number."""
+        if self.is_error or self.reset_next_input:
+            self.current_input = digit
+            self.is_error = False
+            self.reset_next_input = False
+        elif self.current_input == "0":
+            self.current_input = digit
+        else:
+            self.current_input += digit
+        self._refresh_display()
+
+    def append_decimal(self) -> None:
+        """Append a decimal point if one is not already present."""
+        if self.is_error or self.reset_next_input:
+            self.current_input = "0."
+            self.is_error = False
+            self.reset_next_input = False
+        elif "." not in self.current_input:
+            self.current_input += "."
+        self._refresh_display()
+
+    def select_operator(self, operator: str) -> None:
+        """Handle +, -, *, /, or % selection and chain consecutive operations."""
+        if operator not in SUPPORTED_OPERATORS:
+            return
+
+        if self.is_error:
+            self.clear_all()
+            return
+
+        if self.stored_value is not None and self.pending_operator is not None:
+            if not self.reset_next_input:
+                expr = f"{self.stored_value} {self.pending_operator} {self.current_input} ="
+                result = calculate(
+                    self.stored_value, self.current_input, self.pending_operator
+                )
+                if result.startswith("Error:"):
+                    self.current_input = result
+                    self.stored_value = None
+                    self.pending_operator = None
+                    self.reset_next_input = True
+                    self.is_error = True
+                    self._refresh_display()
+                    return
+                self._add_history_entry(expr, result)
+                self.stored_value = result
+                self.current_input = result
+        else:
+            self.stored_value = self.current_input
+
+        self.pending_operator = operator
+        self.reset_next_input = True
+        self._refresh_display()
+
+    def evaluate(self) -> None:
+        """Send operands and operator to backend.calculate(), record history, and show result."""
+        if self.is_error:
+            self.clear_all()
+            return
+
+        if self.stored_value is None or self.pending_operator is None:
+            self._refresh_display()
+            return
+
+        expr = f"{self.stored_value} {self.pending_operator} {self.current_input} ="
+        result = calculate(
+            self.stored_value, self.current_input, self.pending_operator
+        )
+        self.expression_var.set(expr)
+        self.stored_value = None
+        self.pending_operator = None
+        self.reset_next_input = True
+
+        if result.startswith("Error:"):
+            self.current_input = result
+            self.is_error = True
+        else:
+            self.current_input = result
+            self.is_error = False
+            self._add_history_entry(expr, result)
+
+        self.display_var.set(self.current_input)
+        self.display_label.configure(
+            fg=self.TEXT_ERROR if self.is_error else self.TEXT_PRIMARY
+        )
